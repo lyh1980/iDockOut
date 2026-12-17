@@ -1,0 +1,38 @@
+name: Build D2RExtDisplay dylib
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 iOS dylib
+        run: |
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -fobjc-arc \
+            -mios-version-min=15.0 \
+            -framework Foundation \
+            -framework UIKit \
+            -framework QuartzCore \
+            -Wno-deprecated-declarations \
+            -o D2RExtDisplay.dylib \
+            D2RExtDisplay.m
+
+      - name: Ad-hoc sign dylib
+        run: |
+          codesign -f -s - D2RExtDisplay.dylib
+          file D2RExtDisplay.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: D2RExtDisplay-dylib
+          path: D2RExtDisplay.dylib
