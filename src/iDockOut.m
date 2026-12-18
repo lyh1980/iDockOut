@@ -38,6 +38,7 @@ static NSDictionary *PatchSceneManifest(NSDictionary *origManifest) {
     }
 
     NSMutableDictionary *manifest = [origManifest mutableCopy];
+	manifest[@"UIApplicationSupportsMultipleScenes"] = @YES;
     NSDictionary *origConfigs = manifest[@"UISceneConfigurations"];
     NSMutableDictionary *configs = [origConfigs isKindOfClass:[NSDictionary class]]
         ? [origConfigs mutableCopy]
