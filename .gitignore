@@ -1,0 +1,24 @@
+# Compiled binaries & artifacts
+*.dylib
+*.o
+*.a
+*.ipa
+*.zip
+build/
+dist/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# IDEs & Editors
+.vscode/
+.idea/
+*.xcworkspace/
+*.xcodeproj/xcuserdata/
