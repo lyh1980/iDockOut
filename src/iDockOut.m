@@ -8,10 +8,12 @@ static UIWindow *gExtWindow = nil;
 static UIView *gBlackOverlay = nil;
 static UIView *gDebugContainer = nil;
 static UITextView *gDebugTextView = nil;
-static id gAccessoryRegistration = nil; // 强引用持有 UISceneAccessoryRegistration，防止被释放后注销
+static id gAccessoryRegistration = nil;
 static __weak UIWindowScene *gExtSceneFromDelegate = nil;
 static __weak UIView *gMigratedView = nil;
 static __weak UIView *gOriginalSuperview = nil;
+static __weak UIViewController *gMigratedRootVC = nil;
+static BOOL gMovedWholeRootVC = NO;
 static CGRect gOriginalFrame;
 static BOOL gMigrated = NO;
 static NSString *gLastStatus = @"Waiting...";
@@ -22,9 +24,10 @@ static void TrySetupExternalDisplay(void);
 static void RestoreMainDisplay(void);
 static void ScheduleProbes(void);
 static void Configure16by9Mode(UIScreen *extScreen);
+static UIWindowScene *FindExternalWindowScene(void);
 
 // ============================================================================
-// 1. 自定义外接屏 SceneDelegate：同步建窗接住外接屏 UIWindowScene
+// 1. 自定义外接屏 SceneDelegate
 // ============================================================================
 @interface iDockOutExtSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (strong, nonatomic) UIWindow *window;
@@ -41,7 +44,6 @@ static void Configure16by9Mode(UIScreen *extScreen);
 
     Configure16by9Mode(ws.screen);
 
-    // 同步建窗并显示，防止系统回退镜像
     UIWindow *win = [[UIWindow alloc] initWithWindowScene:ws];
     win.backgroundColor = [UIColor blackColor];
     UIViewController *vc = [[UIViewController alloc] init];
@@ -53,9 +55,9 @@ static void Configure16by9Mode(UIScreen *extScreen);
     self.window = win;
     gExtWindow = win;
 
-    dispatch_async(dispatch_get_main_queue(), ^{
+    // 延迟 2.0 秒再迁移视图，确保 DmIOS 完成 Metal 管线与首帧初始化
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         TrySetupExternalDisplay();
-        ScheduleProbes();
     });
 }
 
@@ -70,10 +72,17 @@ static void Configure16by9Mode(UIScreen *extScreen);
 @end
 
 // ============================================================================
-// 2. iOS 27 核心机制：通过 Runtime 动态调用 registerSceneAccessory:
+// 2. iOS 27 动态注册 SceneAccessory（若 App 自身已有外接屏则跳过，不干扰 KYNS/NX2Apple）
 // ============================================================================
 static void RegisterExternalSceneAccessoryIfNeeded(UIWindow *mainWin) {
     if (gAccessoryRegistration != nil) return;
+
+    // 如果 App 自己已经接管了外接屏（如 NX2Apple / KYNS），直接跳过
+    if (FindExternalWindowScene() != nil && gExtSceneFromDelegate == nil) {
+        gAccessoryStatus = @"Skipped (App native ext display)";
+        return;
+    }
+
     if (!mainWin || !mainWin.rootViewController) {
         gAccessoryStatus = @"Waiting for rootVC";
         return;
@@ -90,12 +99,8 @@ static void RegisterExternalSceneAccessoryIfNeeded(UIWindow *mainWin) {
     SEL regSel = NSSelectorFromString(@"registerSceneAccessory:");
     SEL setEnabledSel = NSSelectorFromString(@"setEnabled:");
 
-    if (![accessoryCls respondsToSelector:factorySel]) {
-        gAccessoryStatus = @"Factory selector missing";
-        return;
-    }
-    if (![rootVC respondsToSelector:regSel]) {
-        gAccessoryStatus = @"VC registerSceneAccessory: missing";
+    if (![accessoryCls respondsToSelector:factorySel] || ![rootVC respondsToSelector:regSel]) {
+        gAccessoryStatus = @"iOS 27 selectors missing";
         return;
     }
 
@@ -105,13 +110,13 @@ static void RegisterExternalSceneAccessoryIfNeeded(UIWindow *mainWin) {
 
     id accessory = ((id (*)(id, SEL, id))objc_msgSend)(accessoryCls, factorySel, config);
     if (!accessory) {
-        gAccessoryStatus = @"Accessory creation returned nil";
+        gAccessoryStatus = @"Accessory creation nil";
         return;
     }
 
     id registration = ((id (*)(id, SEL, id))objc_msgSend)(rootVC, regSel, accessory);
     if (!registration) {
-        gAccessoryStatus = @"registerSceneAccessory returned nil";
+        gAccessoryStatus = @"registerSceneAccessory nil";
         return;
     }
 
@@ -189,27 +194,27 @@ static void ShowDebugBanner(void) {
     UIWindow *mainWin = GetMainWindow();
     if (!mainWin) return;
 
-    NSSet<UIScene *> *scenes = UIApplication.sharedApplication.connectedScenes;
-    NSMutableArray<NSString *> *roles = [NSMutableArray array];
-    for (UIScene *s in scenes) {
-        NSString *r = s.session.role ?: @"nil";
-        [roles addObject:[r stringByReplacingOccurrencesOfString:@"UIWindowSceneSessionRole" withString:@""]];
+    UIView *rv = gMigratedView;
+    NSString *layerInfo = @"N/A";
+    if (rv && [rv.layer isKindOfClass:[CAMetalLayer class]]) {
+        CAMetalLayer *ml = (CAMetalLayer *)rv.layer;
+        layerInfo = [NSString stringWithFormat:@"%.0fx%.0f (scale=%.1f)",
+                     ml.drawableSize.width, ml.drawableSize.height, ml.contentsScale];
     }
+
     UIWindowScene *extScene = FindExternalWindowScene();
-    UIScreen *extScreen = extScene ? extScene.screen : (UIScreen.screens.count >= 2 ? UIScreen.screens[1] : nil);
+    UIScreen *extScreen = extScene ? extScene.screen : nil;
 
     NSString *summary = [NSString stringWithFormat:
-        @"[iDockOut v6 iOS27 SceneAccessory]\n"
+        @"[iDockOut v7 FixBlackScreen]\n"
         @"Accessory: %@\n"
-        @"ExtConn: %ld | Scenes(%lu): %@\n"
-        @"UIScreens: %lu | ExtBounds: %@\n"
+        @"ExtBounds: %@ | WholeVC: %@\n"
+        @"MetalLayer: %@\n"
         @"Migrated: %@ | Status: %@",
         gAccessoryStatus,
-        (long)gExtSceneConnectCount,
-        (unsigned long)scenes.count,
-        roles.count ? [roles componentsJoinedByString:@", "] : @"NONE",
-        (unsigned long)UIScreen.screens.count,
         extScreen ? NSStringFromCGRect(extScreen.bounds) : @"N/A",
+        gMovedWholeRootVC ? @"YES" : @"NO",
+        layerInfo,
         gMigrated ? @"YES" : @"NO",
         gLastStatus
     ];
@@ -252,7 +257,7 @@ static void ShowDebugBanner(void) {
 }
 
 // ============================================================================
-// 5. 外接屏 16:9 适配与画面迁移
+// 5. 外接屏 16:9 适配与画面迁移（防黑屏核心修复）
 // ============================================================================
 static void Configure16by9Mode(UIScreen *extScreen) {
     if (!extScreen) return;
@@ -276,11 +281,32 @@ static void Configure16by9Mode(UIScreen *extScreen) {
     if (bestMode) extScreen.currentMode = bestMode;
 }
 
+static void SyncMetalLayerToScreen(UIView *renderView, UIScreen *targetScreen, CGRect targetBounds) {
+    CGFloat scale = targetScreen ? targetScreen.scale : 1.0;
+    renderView.contentScaleFactor = scale;
+    if ([renderView.layer isKindOfClass:[CAMetalLayer class]]) {
+        CAMetalLayer *mLayer = (CAMetalLayer *)renderView.layer;
+        mLayer.contentsScale = scale;
+        mLayer.drawableSize = CGSizeMake(targetBounds.size.width * scale,
+                                         targetBounds.size.height * scale);
+    }
+    [renderView setNeedsLayout];
+    [renderView layoutIfNeeded];
+}
+
 static void TrySetupExternalDisplay(void) {
     UIWindow *mainWin = GetMainWindow();
     if (mainWin) {
-        // 先确保已向 iOS 27 注册外接屏 SceneAccessory
         RegisterExternalSceneAccessoryIfNeeded(mainWin);
+    }
+
+    // 如果不是我们自己接管的外接屏（如 NX2Apple / KYNS），不要插手
+    if (gExtSceneFromDelegate == nil) {
+        if (FindExternalWindowScene() != nil) {
+            gLastStatus = @"Native ext display active";
+        }
+        ShowDebugBanner();
+        return;
     }
 
     if (gMigrated) {
@@ -288,19 +314,9 @@ static void TrySetupExternalDisplay(void) {
         return;
     }
 
-    UIWindowScene *extScene = FindExternalWindowScene();
-    UIScreen *extScreen = extScene ? extScene.screen : (UIScreen.screens.count >= 2 ? UIScreen.screens[1] : nil);
-
-    if (!extScene && !extScreen) {
-        gLastStatus = @"Waiting for external scene...";
-        ShowDebugBanner();
-        return;
-    }
-
-    if (!mainWin) {
-        gLastStatus = @"MainWindow is nil";
-        return;
-    }
+    UIWindowScene *extScene = gExtSceneFromDelegate;
+    UIScreen *extScreen = extScene.screen;
+    if (!mainWin || !extScreen) return;
 
     UIView *renderView = FindRenderView(mainWin);
     if (!renderView) {
@@ -312,53 +328,57 @@ static void TrySetupExternalDisplay(void) {
     Configure16by9Mode(extScreen);
 
     if (!gExtWindow) {
-        if (extScene) {
-            gExtWindow = [[UIWindow alloc] initWithWindowScene:extScene];
-            gLastStatus = @"Migrated via UIWindowScene";
-        } else {
-            gExtWindow = [[UIWindow alloc] initWithFrame:extScreen.bounds];
-            gExtWindow.screen = extScreen;
-            gLastStatus = @"Migrated via legacy UIScreen";
-        }
+        gExtWindow = [[UIWindow alloc] initWithWindowScene:extScene];
         gExtWindow.backgroundColor = [UIColor blackColor];
         UIViewController *extVC = [[UIViewController alloc] init];
         extVC.view.backgroundColor = [UIColor blackColor];
         extVC.view.frame = gExtWindow.bounds;
         gExtWindow.rootViewController = extVC;
-    } else {
-        gLastStatus = @"Migrated into ExtSceneDelegate window";
     }
 
-    UIView *extRootView = gExtWindow.rootViewController.view;
-    extRootView.frame = gExtWindow.bounds;
-
     gMigratedView = renderView;
-    gOriginalSuperview = renderView.superview;
     gOriginalFrame = renderView.frame;
 
-    [renderView removeFromSuperview];
-    renderView.translatesAutoresizingMaskIntoConstraints = YES;
-    renderView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    renderView.frame = extRootView.bounds;
-    [extRootView addSubview:renderView];
+    // 核心修复 1：如果 renderView 就是 rootViewController.view，直接迁移整个 rootViewController，避免破坏 VC 生命周期
+    if (mainWin.rootViewController && renderView == mainWin.rootViewController.view) {
+        gMovedWholeRootVC = YES;
+        gMigratedRootVC = mainWin.rootViewController;
 
-    if ([renderView.layer isKindOfClass:[CAMetalLayer class]]) {
-        CAMetalLayer *mLayer = (CAMetalLayer *)renderView.layer;
-        CGFloat scale = extScreen ? extScreen.scale : 1.0;
-        mLayer.drawableSize = CGSizeMake(gExtWindow.bounds.size.width * scale,
-                                         gExtWindow.bounds.size.height * scale);
+        UIViewController *blackVC = [[UIViewController alloc] init];
+        blackVC.view.backgroundColor = [UIColor blackColor];
+        mainWin.rootViewController = blackVC;
+
+        gExtWindow.rootViewController = gMigratedRootVC;
+        gMigratedRootVC.view.frame = gExtWindow.bounds;
+        SyncMetalLayerToScreen(renderView, extScreen, gExtWindow.bounds);
+        gLastStatus = @"Migrated whole RootVC";
+    } else {
+        // 核心修复 2：不先调用 removeFromSuperview，直接原子 addSubview 到目标视图，避免触发 didMoveToWindow(nil) 导致渲染循环暂停
+        gMovedWholeRootVC = NO;
+        gOriginalSuperview = renderView.superview;
+
+        UIView *extRootView = gExtWindow.rootViewController.view;
+        extRootView.frame = gExtWindow.bounds;
+
+        renderView.translatesAutoresizingMaskIntoConstraints = YES;
+        renderView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        renderView.frame = extRootView.bounds;
+        [extRootView addSubview:renderView];
+
+        SyncMetalLayerToScreen(renderView, extScreen, extRootView.bounds);
+        gLastStatus = @"Atomic reparented RenderView";
+
+        if (!gBlackOverlay) {
+            gBlackOverlay = [[UIView alloc] initWithFrame:mainWin.bounds];
+            gBlackOverlay.backgroundColor = [UIColor blackColor];
+            gBlackOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            gBlackOverlay.userInteractionEnabled = NO;
+            [mainWin addSubview:gBlackOverlay];
+        }
     }
 
     gExtWindow.hidden = NO;
     [UIApplication sharedApplication].idleTimerDisabled = YES;
-
-    if (!gBlackOverlay) {
-        gBlackOverlay = [[UIView alloc] initWithFrame:mainWin.bounds];
-        gBlackOverlay.backgroundColor = [UIColor blackColor];
-        gBlackOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        gBlackOverlay.userInteractionEnabled = NO;
-        [mainWin addSubview:gBlackOverlay];
-    }
 
     gMigrated = YES;
     ShowDebugBanner();
@@ -366,19 +386,20 @@ static void TrySetupExternalDisplay(void) {
 
 static void RestoreMainDisplay(void) {
     if (!gMigrated) return;
+    UIWindow *mainWin = GetMainWindow();
     UIView *renderView = gMigratedView;
-    UIView *origSuper = gOriginalSuperview;
 
-    if (renderView && origSuper) {
-        [renderView removeFromSuperview];
-        renderView.frame = gOriginalFrame;
-        [origSuper addSubview:renderView];
-        if ([renderView.layer isKindOfClass:[CAMetalLayer class]]) {
-            CAMetalLayer *mLayer = (CAMetalLayer *)renderView.layer;
-            CGFloat scale = UIScreen.mainScreen.scale;
-            mLayer.drawableSize = CGSizeMake(gOriginalFrame.size.width * scale,
-                                             gOriginalFrame.size.height * scale);
+    if (gMovedWholeRootVC && gMigratedRootVC && mainWin) {
+        gExtWindow.rootViewController = nil;
+        mainWin.rootViewController = gMigratedRootVC;
+        gMigratedRootVC.view.frame = mainWin.bounds;
+        if (renderView) {
+            SyncMetalLayerToScreen(renderView, UIScreen.mainScreen, mainWin.bounds);
         }
+    } else if (renderView && gOriginalSuperview) {
+        renderView.frame = gOriginalFrame;
+        [gOriginalSuperview addSubview:renderView];
+        SyncMetalLayerToScreen(renderView, UIScreen.mainScreen, gOriginalFrame);
     }
 
     if (gBlackOverlay) {
@@ -392,12 +413,13 @@ static void RestoreMainDisplay(void) {
 
     [UIApplication sharedApplication].idleTimerDisabled = NO;
     gMigrated = NO;
+    gMovedWholeRootVC = NO;
     gLastStatus = @"Disconnected & restored";
     ShowDebugBanner();
 }
 
 static void ScheduleProbes(void) {
-    NSArray<NSNumber *> *delays = @[@0.5, @1.5, @3.0, @5.0];
+    NSArray<NSNumber *> *delays = @[@2.0, @4.0, @6.0];
     for (NSNumber *sec in delays) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec.doubleValue * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
@@ -415,16 +437,7 @@ static void iDockOutInit(void) {
     [nc addObserverForName:UISceneWillConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         ScheduleProbes();
     }];
-    [nc addObserverForName:UISceneDidActivateNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
-        ScheduleProbes();
-    }];
     [nc addObserverForName:UISceneDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
-        if (!FindExternalWindowScene() && UIScreen.screens.count < 2) RestoreMainDisplay();
-    }];
-    [nc addObserverForName:UIScreenDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
-        ScheduleProbes();
-    }];
-    [nc addObserverForName:UIScreenDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         if (!FindExternalWindowScene() && UIScreen.screens.count < 2) RestoreMainDisplay();
     }];
 }
