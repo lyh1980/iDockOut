@@ -332,4 +332,117 @@ static void TrySetupExternalDisplay(void) {
     if (!gBlackOverlay) {
         gBlackOverlay = [[UIView alloc] initWithFrame:mainWin.bounds];
         gBlackOverlay.backgroundColor = [UIColor blackColor];
-        gBlackOverlay.autoresizingMask = UIView
+        gBlackOverlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        gBlackOverlay.userInteractionEnabled = NO;
+        [mainWin addSubview:gBlackOverlay];
+    }
+
+    gMigrated = YES;
+    ShowDebugBanner();
+}
+
+static void RestoreMainDisplay(void) {
+    if (!gMigrated) return;
+
+    UIView *renderView = gMigratedView;
+    UIView *origSuper = gOriginalSuperview;
+
+    if (renderView && origSuper) {
+        [renderView removeFromSuperview];
+        renderView.frame = gOriginalFrame;
+        [origSuper addSubview:renderView];
+
+        if ([renderView.layer isKindOfClass:[CAMetalLayer class]]) {
+            CAMetalLayer *mLayer = (CAMetalLayer *)renderView.layer;
+            CGFloat scale = UIScreen.mainScreen.scale;
+            mLayer.drawableSize = CGSizeMake(gOriginalFrame.size.width * scale,
+                                             gOriginalFrame.size.height * scale);
+        }
+    }
+
+    if (gBlackOverlay) {
+        [gBlackOverlay removeFromSuperview];
+        gBlackOverlay = nil;
+    }
+
+    if (gExtWindow) {
+        gExtWindow.hidden = YES;
+        gExtWindow = nil;
+    }
+
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+    gMigrated = NO;
+    gLastStatus = @"Disconnected & restored";
+    ShowDebugBanner();
+}
+
+static void ScheduleProbes(void) {
+    NSArray<NSNumber *> *delays = @[@0.8, @2.0, @4.0];
+    for (NSNumber *sec in delays) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec.doubleValue * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            TrySetupExternalDisplay();
+        });
+    }
+}
+
+__attribute__((constructor))
+static void iDockOutInit(void) {
+    // 尽早 Hook -[UIApplication setDelegate:] 以捕获游戏真正的 AppDelegate
+    Method m = class_getInstanceMethod([UIApplication class], @selector(setDelegate:));
+    if (m) {
+        gOrigSetDelegate = (void (*)(id, SEL, id<UIApplicationDelegate>))method_getImplementation(m);
+        method_setImplementation(m, (IMP)SwizzledSetDelegate);
+    }
+
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+
+    [nc addObserverForName:UIApplicationDidFinishLaunchingNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        if (UIApplication.sharedApplication.delegate) {
+            HookAppDelegateClass([UIApplication.sharedApplication.delegate class]);
+        }
+        ScheduleProbes();
+    }];
+
+    [nc addObserverForName:UISceneWillConnectNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        ScheduleProbes();
+    }];
+
+    [nc addObserverForName:UISceneDidActivateNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        ScheduleProbes();
+    }];
+
+    [nc addObserverForName:UISceneDidDisconnectNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        if (!FindExternalWindowScene() && UIScreen.screens.count < 2) {
+            RestoreMainDisplay();
+        }
+    }];
+
+    [nc addObserverForName:UIScreenDidConnectNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        ScheduleProbes();
+    }];
+
+    [nc addObserverForName:UIScreenDidDisconnectNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+        if (!FindExternalWindowScene() && UIScreen.screens.count < 2) {
+            RestoreMainDisplay();
+        }
+    }];
+}
