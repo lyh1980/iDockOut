@@ -11,17 +11,112 @@ static __weak UIView *gMigratedView = nil;
 static __weak UIView *gOriginalSuperview = nil;
 static CGRect gOriginalFrame;
 static BOOL gMigrated = NO;
+static BOOL gManifestPatched = NO;
 static NSString *gLastStatus = @"Waiting...";
 static NSString *gAppDelegateName = @"None";
 static NSInteger gHookTriggeredCount = 0;
+static NSInteger gManifestReadCount = 0;
 
 static void TrySetupExternalDisplay(void);
 static void RestoreMainDisplay(void);
 static void ScheduleProbes(void);
 static void HookAppDelegateClass(Class cls);
+static void Configure16by9Mode(UIScreen *extScreen);
 
 // ============================================================================
-// 自定义外接屏 SceneDelegate：专门用来接住系统分配的外接屏 UIWindowScene
+// 动态补丁：在内存中为 Info.plist 的 UIApplicationSceneManifest 注入外接屏声明
+// ============================================================================
+typedef NSDictionary *(*InfoDictIMP)(id, SEL);
+typedef id (*ObjForInfoKeyIMP)(id, SEL, NSString *);
+
+static InfoDictIMP gOrigInfoDictionary = NULL;
+static ObjForInfoKeyIMP gOrigObjectForInfoKey = NULL;
+
+static NSDictionary *PatchSceneManifest(NSDictionary *origManifest) {
+    if (![origManifest isKindOfClass:[NSDictionary class]]) {
+        return origManifest;
+    }
+
+    NSMutableDictionary *manifest = [origManifest mutableCopy];
+    NSDictionary *origConfigs = manifest[@"UISceneConfigurations"];
+    NSMutableDictionary *configs = [origConfigs isKindOfClass:[NSDictionary class]]
+        ? [origConfigs mutableCopy]
+        : [NSMutableDictionary dictionary];
+
+    NSString *extRole = @"UIWindowSceneSessionRoleExternalDisplayNonInteractive";
+    if (!configs[extRole]) {
+        configs[extRole] = @[
+            @{
+                @"UISceneConfigurationName": @"iDockOutExternalConfig",
+                @"UISceneDelegateClassName": @"iDockOutExtSceneDelegate"
+            }
+        ];
+        gManifestPatched = YES;
+    }
+
+    manifest[@"UISceneConfigurations"] = [configs copy];
+    return [manifest copy];
+}
+
+static NSDictionary *SwizzledInfoDictionary(id self, SEL _cmd) {
+    if (!gOrigInfoDictionary) return nil;
+    NSDictionary *orig = gOrigInfoDictionary(self, _cmd);
+
+    static __thread BOOL inHook = NO;
+    if (inHook || !orig) return orig;
+
+    inHook = YES;
+    NSDictionary *result = orig;
+    if (self == [NSBundle mainBundle]) {
+        NSDictionary *origManifest = orig[@"UIApplicationSceneManifest"];
+        if ([origManifest isKindOfClass:[NSDictionary class]]) {
+            gManifestReadCount++;
+            NSMutableDictionary *mutableInfo = [orig mutableCopy];
+            mutableInfo[@"UIApplicationSceneManifest"] = PatchSceneManifest(origManifest);
+            result = [mutableInfo copy];
+        }
+    }
+    inHook = NO;
+    return result;
+}
+
+static id SwizzledObjectForInfoDictionaryKey(id self, SEL _cmd, NSString *key) {
+    if (!gOrigObjectForInfoKey) return nil;
+    id origVal = gOrigObjectForInfoKey(self, _cmd, key);
+
+    static __thread BOOL inHook = NO;
+    if (inHook || !origVal) return origVal;
+
+    inHook = YES;
+    id result = origVal;
+    if (self == [NSBundle mainBundle] && [key isEqualToString:@"UIApplicationSceneManifest"]) {
+        if ([origVal isKindOfClass:[NSDictionary class]]) {
+            gManifestReadCount++;
+            result = PatchSceneManifest((NSDictionary *)origVal);
+        }
+    }
+    inHook = NO;
+    return result;
+}
+
+static void HookNSBundleInfoDictionary(void) {
+    Class bundleCls = [NSBundle class];
+
+    Method mInfo = class_getInstanceMethod(bundleCls, @selector(infoDictionary));
+    if (mInfo) {
+        gOrigInfoDictionary = (InfoDictIMP)method_getImplementation(mInfo);
+        method_setImplementation(mInfo, (IMP)SwizzledInfoDictionary);
+    }
+
+    Method mObj = class_getInstanceMethod(bundleCls, @selector(objectForInfoDictionaryKey:));
+    if (mObj) {
+        gOrigObjectForInfoKey = (ObjForInfoKeyIMP)method_getImplementation(mObj);
+        method_setImplementation(mObj, (IMP)SwizzledObjectForInfoDictionaryKey);
+    }
+}
+
+// ============================================================================
+// 自定义外接屏 SceneDelegate：同步建窗接住外接屏 UIWindowScene，防止回退镜像
 // ============================================================================
 @interface iDockOutExtSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (strong, nonatomic) UIWindow *window;
@@ -34,6 +129,21 @@ static void HookAppDelegateClass(Class cls);
     UIWindowScene *ws = (UIWindowScene *)scene;
     gExtSceneFromDelegate = ws;
     gLastStatus = @"ExtSceneDelegate connected!";
+
+    Configure16by9Mode(ws.screen);
+
+    // 必须在回调中同步创建并显示 UIWindow，否则 iOS 会判定未接管并回退系统镜像
+    UIWindow *win = [[UIWindow alloc] initWithWindowScene:ws];
+    win.backgroundColor = [UIColor blackColor];
+    UIViewController *vc = [[UIViewController alloc] init];
+    vc.view.backgroundColor = [UIColor blackColor];
+    vc.view.frame = win.bounds;
+    win.rootViewController = vc;
+    win.hidden = NO;
+
+    self.window = win;
+    gExtWindow = win;
+
     dispatch_async(dispatch_get_main_queue(), ^{
         TrySetupExternalDisplay();
         ScheduleProbes();
@@ -44,6 +154,7 @@ static void HookAppDelegateClass(Class cls);
     if (scene == gExtSceneFromDelegate) {
         gExtSceneFromDelegate = nil;
     }
+    self.window = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
         RestoreMainDisplay();
     });
@@ -52,7 +163,7 @@ static void HookAppDelegateClass(Class cls);
 @end
 
 // ============================================================================
-// Runtime Hook：拦截 AppDelegate 接管外接屏 Scene 请求
+// Runtime Hook：拦截 AppDelegate 接管外接屏 Scene 请求（双保险）
 // ============================================================================
 static NSMutableDictionary<NSString *, NSValue *> *gOrigConfigIMPs = nil;
 static void (*gOrigSetDelegate)(id, SEL, id<UIApplicationDelegate>) = NULL;
@@ -173,7 +284,9 @@ static void ShowDebugBanner(void) {
     }
     NSString *rolesStr = roleList.count > 0 ? [roleList componentsJoinedByString:@", "] : @"NONE";
 
-    BOOL hasManifest = (NSBundle.mainBundle.infoDictionary[@"UIApplicationSceneManifest"] != nil);
+    NSDictionary *manifest = [NSBundle.mainBundle objectForInfoDictionaryKey:@"UIApplicationSceneManifest"];
+    BOOL hasExtRole = (manifest[@"UISceneConfigurations"][@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"] != nil);
+
     UIWindowScene *extScene = FindExternalWindowScene();
     UIScreen *extScreen = extScene ? extScene.screen : (UIScreen.screens.count >= 2 ? UIScreen.screens[1] : nil);
     UIView *renderView = gMigrated ? gMigratedView : FindRenderView(mainWin);
@@ -185,15 +298,18 @@ static void ShowDebugBanner(void) {
     NSString *extBoundsStr = extScreen ? NSStringFromCGRect(extScreen.bounds) : @"N/A";
 
     NSString *text = [NSString stringWithFormat:
-        @"[iDockOut Debug v2]\n"
-        @"AppDel: %@ | HookHits: %ld | Manifest: %@\n"
+        @"[iDockOut Debug v3]\n"
+        @"AppDel: %@ | HookHits: %ld\n"
+        @"PlistPatched: %@ | ExtRole: %@ | Reads: %ld\n"
         @"Scenes(%lu): %@\n"
         @"UIScreens: %lu | ExtScene: %@ | ExtBounds: %@\n"
         @"Migrated: %@ | Render: %@\n"
         @"Status: %@ (Tap to hide)",
         gAppDelegateName,
         (long)gHookTriggeredCount,
-        hasManifest ? @"YES" : @"NO",
+        gManifestPatched ? @"YES" : @"NO",
+        hasExtRole ? @"YES" : @"NO",
+        (long)gManifestReadCount,
         (unsigned long)scenes.count,
         rolesStr,
         (unsigned long)UIScreen.screens.count,
@@ -293,20 +409,27 @@ static void TrySetupExternalDisplay(void) {
 
     Configure16by9Mode(extScreen);
 
-    if (extScene) {
-        gExtWindow = [[UIWindow alloc] initWithWindowScene:extScene];
-        gLastStatus = @"Migrated via UIWindowScene";
+    // 如果 SceneDelegate 已经建好外接窗口则直接复用，避免重叠建窗
+    if (!gExtWindow) {
+        if (extScene) {
+            gExtWindow = [[UIWindow alloc] initWithWindowScene:extScene];
+            gLastStatus = @"Migrated via UIWindowScene";
+        } else {
+            gExtWindow = [[UIWindow alloc] initWithFrame:extScreen.bounds];
+            gExtWindow.screen = extScreen;
+            gLastStatus = @"Migrated via legacy UIScreen";
+        }
+        gExtWindow.backgroundColor = [UIColor blackColor];
+        UIViewController *extVC = [[UIViewController alloc] init];
+        extVC.view.backgroundColor = [UIColor blackColor];
+        extVC.view.frame = gExtWindow.bounds;
+        gExtWindow.rootViewController = extVC;
     } else {
-        gExtWindow = [[UIWindow alloc] initWithFrame:extScreen.bounds];
-        gExtWindow.screen = extScreen;
-        gLastStatus = @"Migrated via legacy UIScreen";
+        gLastStatus = @"Migrated into ExtSceneDelegate window";
     }
 
-    gExtWindow.backgroundColor = [UIColor blackColor];
-    UIViewController *extVC = [[UIViewController alloc] init];
-    extVC.view.backgroundColor = [UIColor blackColor];
-    extVC.view.frame = gExtWindow.bounds;
-    gExtWindow.rootViewController = extVC;
+    UIView *extRootView = gExtWindow.rootViewController.view;
+    extRootView.frame = gExtWindow.bounds;
 
     gMigratedView = renderView;
     gOriginalSuperview = renderView.superview;
@@ -315,8 +438,8 @@ static void TrySetupExternalDisplay(void) {
     [renderView removeFromSuperview];
     renderView.translatesAutoresizingMaskIntoConstraints = YES;
     renderView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    renderView.frame = extVC.view.bounds;
-    [extVC.view addSubview:renderView];
+    renderView.frame = extRootView.bounds;
+    [extRootView addSubview:renderView];
 
     if ([renderView.layer isKindOfClass:[CAMetalLayer class]]) {
         CAMetalLayer *mLayer = (CAMetalLayer *)renderView.layer;
@@ -326,7 +449,6 @@ static void TrySetupExternalDisplay(void) {
     }
 
     gExtWindow.hidden = NO;
-    [gExtWindow makeKeyAndVisible];
 
     [UIApplication sharedApplication].idleTimerDisabled = YES;
     if (!gBlackOverlay) {
@@ -388,7 +510,10 @@ static void ScheduleProbes(void) {
 
 __attribute__((constructor))
 static void iDockOutInit(void) {
-    // 尽早 Hook -[UIApplication setDelegate:] 以捕获游戏真正的 AppDelegate
+    // 1. 最早时机 Hook NSBundle，在 UIKit 读取前动态注入外接屏 SceneManifest
+    HookNSBundleInfoDictionary();
+
+    // 2. Hook -[UIApplication setDelegate:] 以捕获游戏真正的 AppDelegate
     Method m = class_getInstanceMethod([UIApplication class], @selector(setDelegate:));
     if (m) {
         gOrigSetDelegate = (void (*)(id, SEL, id<UIApplicationDelegate>))method_getImplementation(m);
