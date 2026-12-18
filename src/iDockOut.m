@@ -2,26 +2,25 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
-#import <dlfcn.h>
+#import <objc/message.h>
 
 static UIWindow *gExtWindow = nil;
 static UIView *gBlackOverlay = nil;
 static UIView *gDebugContainer = nil;
 static UITextView *gDebugTextView = nil;
+static id gAccessoryRegistration = nil; // 强引用持有 UISceneAccessoryRegistration，防止被释放后注销
 static __weak UIWindowScene *gExtSceneFromDelegate = nil;
 static __weak UIView *gMigratedView = nil;
 static __weak UIView *gOriginalSuperview = nil;
 static CGRect gOriginalFrame;
 static BOOL gMigrated = NO;
 static NSString *gLastStatus = @"Waiting...";
-static NSString *gHookedClasses = @"None";
-static NSInteger gHookTriggeredCount = 0;
+static NSString *gAccessoryStatus = @"Not registered";
 static NSInteger gExtSceneConnectCount = 0;
 
 static void TrySetupExternalDisplay(void);
 static void RestoreMainDisplay(void);
 static void ScheduleProbes(void);
-static void HookAppDelegateClass(Class cls);
 static void Configure16by9Mode(UIScreen *extScreen);
 
 // ============================================================================
@@ -42,6 +41,7 @@ static void Configure16by9Mode(UIScreen *extScreen);
 
     Configure16by9Mode(ws.screen);
 
+    // 同步建窗并显示，防止系统回退镜像
     UIWindow *win = [[UIWindow alloc] initWithWindowScene:ws];
     win.backgroundColor = [UIColor blackColor];
     UIViewController *vc = [[UIViewController alloc] init];
@@ -70,82 +70,59 @@ static void Configure16by9Mode(UIScreen *extScreen);
 @end
 
 // ============================================================================
-// 2. Runtime Hook：在 constructor 阶段直接拦截所有 AppDelegate 类（早于 UIApplicationMain）
+// 2. iOS 27 核心机制：通过 Runtime 动态调用 registerSceneAccessory:
 // ============================================================================
-static NSMutableDictionary<NSString *, NSValue *> *gOrigConfigIMPs = nil;
-static NSMutableArray<NSString *> *gHookedClassList = nil;
-typedef UISceneConfiguration *(*ConfigForSceneIMP)(id, SEL, UIApplication *, UISceneSession *, UISceneConnectionOptions *);
-
-static UISceneConfiguration *HookedConfigForScene(id self, SEL _cmd, UIApplication *application, UISceneSession *connectingSceneSession, UISceneConnectionOptions *options) {
-    NSString *role = connectingSceneSession.role ?: @"";
-    if ([role containsString:@"ExternalDisplay"]) {
-        gHookTriggeredCount++;
-        // 与 NX2Apple 一致：name 传 nil，直接指定 delegateClass
-        UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:nil sessionRole:role];
-        config.delegateClass = [iDockOutExtSceneDelegate class];
-        return config;
+static void RegisterExternalSceneAccessoryIfNeeded(UIWindow *mainWin) {
+    if (gAccessoryRegistration != nil) return;
+    if (!mainWin || !mainWin.rootViewController) {
+        gAccessoryStatus = @"Waiting for rootVC";
+        return;
     }
 
-    NSString *clsName = NSStringFromClass([self class]);
-    NSValue *origVal = gOrigConfigIMPs[clsName];
-    if (origVal) {
-        ConfigForSceneIMP origIMP = (ConfigForSceneIMP)[origVal pointerValue];
-        if (origIMP) {
-            return origIMP(self, _cmd, application, connectingSceneSession, options);
-        }
+    UIViewController *rootVC = mainWin.rootViewController;
+    Class accessoryCls = NSClassFromString(@"UISceneAccessory");
+    if (!accessoryCls) {
+        gAccessoryStatus = @"UISceneAccessory class missing";
+        return;
     }
-    return [[UISceneConfiguration alloc] initWithName:@"Default" sessionRole:role];
-}
 
-static void HookAppDelegateClass(Class cls) {
-    if (!cls) return;
-    if (!gOrigConfigIMPs) gOrigConfigIMPs = [NSMutableDictionary dictionary];
-    if (!gHookedClassList) gHookedClassList = [NSMutableArray array];
+    SEL factorySel = NSSelectorFromString(@"externalNonInteractiveSceneAccessoryWithConfiguration:");
+    SEL regSel = NSSelectorFromString(@"registerSceneAccessory:");
+    SEL setEnabledSel = NSSelectorFromString(@"setEnabled:");
 
-    NSString *clsName = NSStringFromClass(cls);
-    if (gOrigConfigIMPs[clsName] != nil) return;
+    if (![accessoryCls respondsToSelector:factorySel]) {
+        gAccessoryStatus = @"Factory selector missing";
+        return;
+    }
+    if (![rootVC respondsToSelector:regSel]) {
+        gAccessoryStatus = @"VC registerSceneAccessory: missing";
+        return;
+    }
 
-    SEL sel = @selector(application:configurationForConnectingSceneSession:options:);
-    Method origMethod = class_getInstanceMethod(cls, sel);
-    if (origMethod) {
-        IMP origIMP = method_getImplementation(origMethod);
-        gOrigConfigIMPs[clsName] = [NSValue valueWithPointer:(void *)origIMP];
-        class_replaceMethod(cls, sel, (IMP)HookedConfigForScene, method_getTypeEncoding(origMethod));
+    UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:nil
+                                                                  sessionRole:@"UIWindowSceneSessionRoleExternalDisplayNonInteractive"];
+    config.delegateClass = [iDockOutExtSceneDelegate class];
+
+    id accessory = ((id (*)(id, SEL, id))objc_msgSend)(accessoryCls, factorySel, config);
+    if (!accessory) {
+        gAccessoryStatus = @"Accessory creation returned nil";
+        return;
+    }
+
+    id registration = ((id (*)(id, SEL, id))objc_msgSend)(rootVC, regSel, accessory);
+    if (!registration) {
+        gAccessoryStatus = @"registerSceneAccessory returned nil";
+        return;
+    }
+
+    gAccessoryRegistration = registration;
+
+    if ([registration respondsToSelector:setEnabledSel]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(registration, setEnabledSel, YES);
+        gAccessoryStatus = @"Registered & Enabled (YES)";
     } else {
-        gOrigConfigIMPs[clsName] = [NSValue valueWithPointer:NULL];
-        class_addMethod(cls, sel, (IMP)HookedConfigForScene, "@@:@@@");
+        gAccessoryStatus = @"Registered (no setEnabled:)";
     }
-
-    [gHookedClassList addObject:clsName];
-    gHookedClasses = [gHookedClassList componentsJoinedByString:@", "];
-}
-
-// 扫描已加载的非系统类，提前 Hook 所有实现 UIApplicationDelegate 的类（如 App / AppDelegate）
-static void HookAllLoadedAppDelegatesEarly(void) {
-    Protocol *appDelProto = @protocol(UIApplicationDelegate);
-    int numClasses = objc_getClassList(NULL, 0);
-    if (numClasses <= 0) return;
-
-    Class *classes = (Class *)malloc(sizeof(Class) * numClasses);
-    if (!classes) return;
-    numClasses = objc_getClassList(classes, numClasses);
-
-    for (int i = 0; i < numClasses; i++) {
-        Class cls = classes[i];
-        Dl_info info;
-        if (!dladdr((__bridge const void *)cls, &info) || !info.dli_fname) continue;
-        if (strncmp(info.dli_fname, "/System/", 8) == 0 ||
-            strncmp(info.dli_fname, "/usr/", 5) == 0) {
-            continue;
-        }
-        NSString *name = NSStringFromClass(cls);
-        if ([name isEqualToString:@"App"] ||
-            [name isEqualToString:@"AppDelegate"] ||
-            class_conformsToProtocol(cls, appDelProto)) {
-            HookAppDelegateClass(cls);
-        }
-    }
-    free(classes);
 }
 
 // ============================================================================
@@ -198,7 +175,7 @@ static UIWindowScene *FindExternalWindowScene(void) {
 }
 
 // ============================================================================
-// 4. 精简诊断浮窗（确认生效后可一键隐藏）
+// 4. 精简诊断浮窗（带 Hide 按钮）
 // ============================================================================
 @interface iDockOutHideAction : NSObject
 @end
@@ -222,13 +199,12 @@ static void ShowDebugBanner(void) {
     UIScreen *extScreen = extScene ? extScene.screen : (UIScreen.screens.count >= 2 ? UIScreen.screens[1] : nil);
 
     NSString *summary = [NSString stringWithFormat:
-        @"[iDockOut v5 EarlyHook]\n"
-        @"Hooked: %@ | HookHits: %ld | ExtConn: %ld\n"
-        @"Scenes(%lu): %@\n"
+        @"[iDockOut v6 iOS27 SceneAccessory]\n"
+        @"Accessory: %@\n"
+        @"ExtConn: %ld | Scenes(%lu): %@\n"
         @"UIScreens: %lu | ExtBounds: %@\n"
         @"Migrated: %@ | Status: %@",
-        gHookedClasses,
-        (long)gHookTriggeredCount,
+        gAccessoryStatus,
         (long)gExtSceneConnectCount,
         (unsigned long)scenes.count,
         roles.count ? [roles componentsJoinedByString:@", "] : @"NONE",
@@ -301,6 +277,12 @@ static void Configure16by9Mode(UIScreen *extScreen) {
 }
 
 static void TrySetupExternalDisplay(void) {
+    UIWindow *mainWin = GetMainWindow();
+    if (mainWin) {
+        // 先确保已向 iOS 27 注册外接屏 SceneAccessory
+        RegisterExternalSceneAccessoryIfNeeded(mainWin);
+    }
+
     if (gMigrated) {
         ShowDebugBanner();
         return;
@@ -310,12 +292,11 @@ static void TrySetupExternalDisplay(void) {
     UIScreen *extScreen = extScene ? extScene.screen : (UIScreen.screens.count >= 2 ? UIScreen.screens[1] : nil);
 
     if (!extScene && !extScreen) {
-        gLastStatus = @"No extScene or extScreen detected";
+        gLastStatus = @"Waiting for external scene...";
         ShowDebugBanner();
         return;
     }
 
-    UIWindow *mainWin = GetMainWindow();
     if (!mainWin) {
         gLastStatus = @"MainWindow is nil";
         return;
@@ -416,7 +397,7 @@ static void RestoreMainDisplay(void) {
 }
 
 static void ScheduleProbes(void) {
-    NSArray<NSNumber *> *delays = @[@0.8, @2.0, @4.0];
+    NSArray<NSNumber *> *delays = @[@0.5, @1.5, @3.0, @5.0];
     for (NSNumber *sec in delays) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(sec.doubleValue * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
@@ -427,22 +408,22 @@ static void ScheduleProbes(void) {
 
 __attribute__((constructor))
 static void iDockOutInit(void) {
-    // 核心修复：在 UIApplicationMain 运行前直接扫描并 Hook AppDelegate 类
-    HookAllLoadedAppDelegatesEarly();
-
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     [nc addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
-        if (UIApplication.sharedApplication.delegate) {
-            HookAppDelegateClass([UIApplication.sharedApplication.delegate class]);
-        }
         ScheduleProbes();
     }];
-    [nc addObserverForName:UISceneWillConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) { ScheduleProbes(); }];
-    [nc addObserverForName:UISceneDidActivateNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) { ScheduleProbes(); }];
+    [nc addObserverForName:UISceneWillConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+        ScheduleProbes();
+    }];
+    [nc addObserverForName:UISceneDidActivateNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+        ScheduleProbes();
+    }];
     [nc addObserverForName:UISceneDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         if (!FindExternalWindowScene() && UIScreen.screens.count < 2) RestoreMainDisplay();
     }];
-    [nc addObserverForName:UIScreenDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) { ScheduleProbes(); }];
+    [nc addObserverForName:UIScreenDidConnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+        ScheduleProbes();
+    }];
     [nc addObserverForName:UIScreenDidDisconnectNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
         if (!FindExternalWindowScene() && UIScreen.screens.count < 2) RestoreMainDisplay();
     }];
